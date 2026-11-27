@@ -33,6 +33,8 @@ export interface SearchOptions {
   input?: string;
   /** INNUM / INCHR を使わない。 */
   noInput?: boolean;
+  /** 使わない命令（たとえば ["PUSH"] でリテラルを禁じる）。 */
+  forbid?: readonly string[];
   /** 1 つのループを回す命令数の上限。 */
   loopStepLimit?: number;
   /** 進み具合を知らせる。 */
@@ -372,7 +374,9 @@ export function search(options: SearchOptions): SearchResult {
   const { target, maxLength } = options;
   const input = Array.from(options.input ?? "", (c) => c.codePointAt(0)!);
   const loopStepLimit = options.loopStepLimit ?? 100_000;
-  const allowed = (op: OpCode) => !(options.noInput && (op === Op.INNUM || op === Op.INCHR));
+  const forbidden = new Set((options.forbid ?? []).map((m) => m.toUpperCase()));
+  const allowed = (op: OpCode) =>
+    !(options.noInput && (op === Op.INNUM || op === Op.INCHR)) && !forbidden.has(OP_INFO[op]!.mnemonic);
   const simpleOps = OPS.filter(
     (o) => o.op !== Op.PUSH && o.op !== Op.IF && o.op !== Op.WHILE && o.op !== Op.END && allowed(o.op),
   );
@@ -451,7 +455,7 @@ export function search(options: SearchOptions): SearchResult {
       }
       const room = maxLength - cost;
       // PUSH n
-      for (let n = 0n; ; n++) {
+      for (let n = 0n; allowed(Op.PUSH); n++) {
         const len = C(Op.PUSH).length + literalLength(n);
         if (len + OUTPUT_COST > room) break;
         relax(key, { stack: [...s.stack, n], out: s.out, inPos: s.inPos }, cost + len, C(Op.PUSH) + encodeLiteral(n));

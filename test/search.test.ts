@@ -55,3 +55,8 @@ test("ループの停止しない判定", () => {
   assert.equal(execute(compile("WHILE ADD END"), st([1n]), [], "x", 1000), "error");
   assert.equal(execute(compile("WHILE 9 OUTNUM 1 END"), st([1n]), [], "2027", 1000), "pruned");
 });
+
+test("命令を禁じて探せる", () => {
+  const r = search({ target: "0", maxLength: 8, forbid: ["PUSH"] });
+  assert.deepEqual(r.solutions, [assemble("DEPTH OUTNUM")]);
+});

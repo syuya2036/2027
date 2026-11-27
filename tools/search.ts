@@ -18,10 +18,11 @@ const target = arg("--target") ?? "2027";
 const maxLength = Number(arg("--max") ?? "16");
 const input = arg("--input") ?? "";
 const noInput = process.argv.includes("--no-input");
+const forbid = (arg("--forbid") ?? "").split(",").filter(Boolean);
 const json = arg("--json");
 
-console.log(`目標 ${JSON.stringify(target)}、長さ ${maxLength} 以下、入力 ${JSON.stringify(input)}${noInput ? "、入力命令なし" : ""}`);
-const result = search({ target, maxLength, input, noInput, onProgress: (m) => console.log("  " + m) });
+console.log(`目標 ${JSON.stringify(target)}、長さ ${maxLength} 以下、入力 ${JSON.stringify(input)}${noInput ? "、入力命令なし" : ""}${forbid.length ? `、使わない命令 ${forbid.join(" ")}` : ""}`);
+const result = search({ target, maxLength, input, noInput, forbid, onProgress: (m) => console.log("  " + m) });
 
 console.log(`\n状態の数（費用ごと）: ${result.statesByCost.join(" ")}`);
 console.log(`状態の総数: ${result.statesByCost.reduce((a, b) => a + b, 0)}`);
