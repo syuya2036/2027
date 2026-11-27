@@ -42,3 +42,35 @@ test("「抜けない」と判定したループは、実際に回しても抜�
   }
   assert.ok(proved > 1000, `${proved}`);
 });
+
+test("区間の演算は具体的な値の結果を含む", async () => {
+  const { intervalOps: o } = await import("../tools/abstract.ts");
+  const { floorDiv, floorMod } = await import("../src/index.ts");
+  const has = (iv: { lo: bigint | null; hi: bigint | null; nz: boolean }, v: bigint) =>
+    (iv.lo === null || iv.lo <= v) && (iv.hi === null || v <= iv.hi) && !(iv.nz && v === 0n);
+  const ranges: Array<[bigint | null, bigint | null]> = [];
+  for (const lo of [null, -4n, -1n, 0n, 1n, 3n]) for (const hi of [-3n, -1n, 0n, 2n, 5n, null]) if (lo === null || hi === null || lo <= hi) ranges.push([lo, hi]);
+  const sample = (r: [bigint | null, bigint | null]) => {
+    const lo = r[0] ?? -9n, hi = r[1] ?? 9n;
+    const out: bigint[] = [];
+    for (let v = lo; v <= hi; v++) out.push(v);
+    return out;
+  };
+  for (const ra of ranges) for (const rb of ranges) {
+    const a = o.mk(ra[0], ra[1]);
+    const b = o.mk(rb[0], rb[1]);
+    const ops: Array<[string, (x: bigint, y: bigint) => bigint | undefined]> = [
+      ["div", (x, y) => (y === 0n ? undefined : floorDiv(x, y))],
+      ["mod", (x, y) => (y === 0n ? undefined : floorMod(x, y))],
+      ["mul", (x, y) => x * y],
+      ["add", (x, y) => x + y],
+    ];
+    for (const [name, f] of ops) {
+      const r = name === "div" ? o.divResult(a, b) : name === "mod" ? o.modResult(b) : name === "mul" ? o.mulIv(a, b) : o.addIv(a, b);
+      for (const x of sample(ra)) for (const y of sample(rb)) {
+        const v = f(x, y);
+        if (v !== undefined) assert.ok(has(r, v), `${name} ${ra} ${rb}: ${x},${y} -> ${v} not in ${r.lo}..${r.hi}`);
+      }
+    }
+  }
+});

@@ -93,19 +93,32 @@ function mulIv(a: Iv, b: Iv): Iv {
   return mk(typeof lo === "bigint" ? lo : null, typeof hi === "bigint" ? hi : null, a.nz && b.nz);
 }
 
-function divResult(a: Iv, b: Iv): Iv {
-  // 除数が定数 k なら、⌊x/k⌋ は単調（k > 0 なら増加、k < 0 なら減少）
-  if (b.lo !== null && b.lo === b.hi && b.lo !== 0n) {
-    const k = b.lo;
-    const fd = (x: bigint) => {
-      const q = x / k;
-      return x % k !== 0n && (x < 0n) !== (k < 0n) ? q - 1n : q;
-    };
-    const lo = a.lo === null ? null : fd(a.lo);
-    const hi = a.hi === null ? null : fd(a.hi);
-    return k > 0n ? mk(lo, hi) : mk(hi, lo);
+/** ⌊x/y⌋（床除算）。 */
+function fdiv(x: bigint, y: bigint): bigint {
+  const q = x / y;
+  return x % y !== 0n && (x < 0n) !== (y < 0n) ? q - 1n : q;
+}
+
+/** 除数が正の区間 b（b.lo ≥ 1）のときの ⌊a/b⌋ の区間。 */
+function divPositive(a: Iv, b: Iv): Iv {
+  const bl = b.lo!;
+  if (a.lo !== null && a.lo >= 0n) {
+    // 0 以上を正の数で割ると 0 以上で、大きい除数ほど小さい
+    return mk(b.hi === null ? 0n : fdiv(a.lo, b.hi), a.hi === null ? null : fdiv(a.hi, bl));
   }
-  return TOP;
+  if (a.hi !== null && a.hi < 0n) {
+    // 負の数を正の数で割った床は -1 以下
+    const hi = b.hi === null ? -1n : fdiv(a.hi, b.hi);
+    return mk(a.lo === null ? null : fdiv(a.lo, bl), hi < -1n ? hi : -1n);
+  }
+  return mk(a.lo === null ? null : fdiv(a.lo, bl), a.hi === null ? null : fdiv(a.hi, bl));
+}
+
+function divResult(a: Iv, b: Iv): Iv {
+  if (b.lo !== null && b.lo > 0n) return divPositive(a, b);
+  // 除数が負なら ⌊a/b⌋ = ⌊(−a)/(−b)⌋
+  if (b.hi !== null && b.hi < 0n) return divPositive(negIv(a), negIv(b));
+  return TOP; // 除数が 0 を含む（0 のときはエラーなので、それ以外の場合を全て含めばよい）
 }
 
 function eqResult(a: Iv, b: Iv): Iv {
@@ -132,15 +145,23 @@ function modResult(b: Iv): Iv {
 }
 
 /**
- * 抽象的な値。
- *   iv:  区間
- *   sym: 「この値は、自分が置かれているスタックの添字（いちばん下を 0 とする）に off を足したもの」
- * DEPTH が積む値は、積まれた位置の添字に等しい（sym, off = 0）。この関係は値を動かしても、
- * 動かした距離だけ off をずらせば保てる。PICK の深さが sym なら、取り出す位置の添字が定数に決まる。
+ * 抽象的な値。区間 iv と、分かっていれば関係 off を持つ。
+ * off は「この値は、自分が置かれているスタックの添字（いちばん下を 0 とする）に off を足したもの」を表す。
+ * DEPTH が積む値は、積まれた位置の添字に等しい（off = 0）。この関係は値を動かしても、
+ * 動かした距離だけ off をずらせば保てる。PICK の深さが関係を持てば、取り出す位置の添字が定数に決まる。
+ * 値の区間は、iv と「添字の区間 + off」の共通部分になる。
  */
-type AVal = { kind: "iv"; iv: Iv } | { kind: "sym"; off: bigint };
+type AVal = { iv: Iv; off: bigint | null };
 
-const ivVal = (iv: Iv): AVal => ({ kind: "iv", iv });
+const ivVal = (iv: Iv): AVal => ({ iv, off: null });
+
+/** 2 つの区間の共通部分。空なら a を返す（空になるのは到達しない場合だけなので、それで健全）。 */
+function meetIv(a: Iv, b: Iv): Iv {
+  const lo = a.lo === null ? b.lo : b.lo === null ? a.lo : a.lo > b.lo ? a.lo : b.lo;
+  const hi = a.hi === null ? b.hi : b.hi === null ? a.hi : a.hi < b.hi ? a.hi : b.hi;
+  if (lo !== null && hi !== null && lo > hi) return a;
+  return mk(lo, hi, a.nz || b.nz);
+}
 
 /**
  * 抽象的なスタック。下から順に
@@ -174,7 +195,7 @@ function slotIndex(s: AStack, j: number): Iv {
 
 /** 添字 index にある値 v の区間。 */
 function valueAt(v: AVal, index: Iv): Iv {
-  return v.kind === "iv" ? v.iv : addIv(index, exact(v.off));
+  return v.off === null ? v.iv : meetIv(v.iv, addIv(index, exact(v.off)));
 }
 
 /** middle の値の添字の範囲。 */
@@ -185,12 +206,11 @@ function midIndex(s: AStack): Iv {
 
 /** 添字 from にあった値を添字 to へ動かしたもの（from − to は定数）。 */
 function moved(v: AVal, delta: bigint): AVal {
-  return v.kind === "iv" ? v : { kind: "sym", off: v.off + delta };
+  return { iv: v.iv, off: v.off === null ? null : v.off + delta };
 }
 
 function joinVal(a: AVal, ia: Iv, b: AVal, ib: Iv): AVal {
-  if (a.kind === "sym" && b.kind === "sym" && a.off === b.off) return a;
-  return ivVal(joinIv(valueAt(a, ia), valueAt(b, ib)));
+  return { iv: joinIv(valueAt(a, ia), valueAt(b, ib)), off: a.off !== null && a.off === b.off ? a.off : null };
 }
 
 function cloneStack(s: AStack): AStack {
@@ -199,9 +219,9 @@ function cloneStack(s: AStack): AStack {
 
 function push(s: AStack, v: AVal): void {
   // 位置が決まっている所に定数を積むときは、関係の形で持つ（精度は落ちず、値を動かしても関係が保てる）
-  if (v.kind === "iv" && v.iv.lo !== null && v.iv.lo === v.iv.hi) {
+  if (v.off === null && v.iv.lo !== null && v.iv.lo === v.iv.hi) {
     const index = slotIndex(s, s.window.length);
-    if (index.lo !== null && index.lo === index.hi) v = { kind: "sym", off: v.iv.lo - index.lo };
+    if (index.lo !== null && index.lo === index.hi) v = { iv: v.iv, off: v.iv.lo - index.lo };
   }
   s.window.push(v);
   if (s.window.length > W) {
@@ -235,7 +255,7 @@ function popIv(s: AStack): Iv | undefined {
 
 /**
  * 添字 t（いちばん下を 0 とする）にある値の区間。どこにあるか決められなければ undefined。
- * middle の値は全て mid を満たすので、添字が決まれば mid が sym のとき値も 1 つに決まる。
+ * middle の値は全て mid を満たすので、添字が決まれば mid が関係を持つとき値も 1 つに決まる。
  */
 function valueAtIndex(s: AStack, t: bigint): Iv | undefined {
   const b = BigInt(s.base.length);
@@ -326,9 +346,7 @@ function joinStack(a: AStack | null, b: AStack | null): AStack | null {
 }
 
 function widenVal(old: AVal, next: AVal): AVal {
-  if (old.kind === "iv" && next.kind === "iv") return ivVal(widenIv(old.iv, next.iv));
-  if (old.kind === "sym" && next.kind === "sym" && old.off === next.off) return next;
-  return next; // old が sym で next が iv になった。この切り替わりは各位置で 1 度しか起きないので、広げなくても止まる
+  return { iv: widenIv(old.iv, next.iv), off: old.off !== null && old.off === next.off ? next.off : null };
 }
 
 function widenStack(old: AStack, next: AStack): AStack {
@@ -342,8 +360,7 @@ function widenStack(old: AStack, next: AStack): AStack {
   };
 }
 
-const sameVal = (a: AVal, b: AVal) =>
-  a.kind === "iv" ? b.kind === "iv" && eqIv(a.iv, b.iv) : b.kind === "sym" && a.off === b.off;
+const sameVal = (a: AVal, b: AVal) => eqIv(a.iv, b.iv) && a.off === b.off;
 
 function sameStack(a: AStack, b: AStack): boolean {
   if (a.window.length !== b.window.length || !eqIv(a.midCount, b.midCount)) return false;
@@ -376,7 +393,8 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
         push(st, ivVal(exact(ins.value)));
         break;
       case Op.DEPTH:
-        push(st, { kind: "sym", off: 0n }); // 積まれる位置の添字 = 積む前の高さ
+        // 積まれる値は積む前の高さで、それは積まれる位置の添字に等しい
+        push(st, { iv: slotIndex(st, st.window.length), off: 0n });
         break;
       case Op.INCHR:
         push(st, ivVal(inputEmpty ? exact(-1n) : mk(-1n, 0x10ffffn)));
@@ -435,7 +453,7 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
       case Op.PICK:
       case Op.ROLL: {
         const top = w[w.length - 1];
-        if (top !== undefined && top.kind === "sym") {
+        if (top !== undefined && top.off !== null) {
           // 深さの値は（下ろした後の高さ h）+ off なので、取り出す位置の添字は h − 1 − (h + off) = −1 − off
           w.pop();
           const t = -1n - top.off;
@@ -511,18 +529,6 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
           dead = true;
           break;
         }
-        // DEPTH の値 ± 定数は、関係を保ったまま積める
-        if (
-          aVal !== undefined &&
-          aVal.kind === "sym" &&
-          aIndex !== undefined &&
-          bIv.lo !== null &&
-          bIv.lo === bIv.hi &&
-          (ins.op === Op.ADD || ins.op === Op.SUB)
-        ) {
-          push(st, { kind: "sym", off: aVal.off + (ins.op === Op.ADD ? bIv.lo : -bIv.lo) });
-          break;
-        }
         let r: Iv;
         switch (ins.op) {
           case Op.ADD:
@@ -546,7 +552,12 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
           default:
             r = divResult(aIv, bIv); // DIV
         }
-        push(st, ivVal(r));
+        // 関係を持つ値 ± 定数は、関係も保ったまま積める（結果は a のあった位置に置かれる）
+        if (aVal !== undefined && aVal.off !== null && aIndex !== undefined && bIv.lo !== null && bIv.lo === bIv.hi && (ins.op === Op.ADD || ins.op === Op.SUB)) {
+          push(st, { iv: r, off: aVal.off + (ins.op === Op.ADD ? bIv.lo : -bIv.lo) });
+        } else {
+          push(st, ivVal(r));
+        }
       }
     }
     if (dead) s = null;
@@ -599,3 +610,6 @@ function provesFrom(code: Code[], stack: readonly bigint[], k: number, inputEmpt
   }
   return false;
 }
+
+/** テストのために区間の演算を出しておく。 */
+export const intervalOps = { mk, divResult, mulIv, addIv, modResult, eqResult, ltResult };
