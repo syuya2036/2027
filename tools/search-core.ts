@@ -22,6 +22,7 @@
  * 上限まで回しても停止も繰り返しも確かめられなかったものは「未解決」として報告し、結論から除かない。
  */
 
+import { provesNoExit } from "./abstract.ts";
 import { OP_INFO, Op, OPS, encodeLiteral, floorDiv, floorMod, literalLength, parse, type OpCode } from "../src/index.ts";
 
 export interface SearchOptions {
@@ -35,6 +36,10 @@ export interface SearchOptions {
   noInput?: boolean;
   /** 使わない命令（たとえば ["PUSH"] でリテラルを禁じる）。 */
   forbid?: readonly string[];
+  /** ループ（WHILE）を使わない。直線のプログラムだけを探す。 */
+  noLoops?: boolean;
+  /** ループの本体の長さの上限（文字数）。省くと上限なし（全体の長さの上限だけで決まる）。 */
+  maxLoopBody?: number;
   /** 1 つのループを回す命令数の上限。 */
   loopStepLimit?: number;
   /** 進み具合を知らせる。 */
@@ -48,7 +53,7 @@ export interface MachineState {
 }
 
 /** ループを回した結果の分類。 */
-export type LoopOutcome = "exit" | "error" | "pruned" | "cycle" | "translated" | "unresolved";
+export type LoopOutcome = "exit" | "error" | "pruned" | "cycle" | "translated" | "noexit" | "unresolved";
 
 export interface Unresolved {
   /** そのループに入る直前までのプログラム（の一つ）。 */
@@ -269,6 +274,9 @@ interface Snapshot {
   sawDepth: boolean;
 }
 
+/** ループの中でこれを超える整数ができたら、具体的に回すのをやめる。 */
+const HUGE = 1n << 4096n;
+
 /** 平行移動した繰り返しを調べるために残しておく、直近の WHILE の時点の数。 */
 const RECENT = 16;
 /** これより深いスタックは、完全一致の繰り返しの表に入れない（文字列にするのが重いので）。 */
@@ -297,11 +305,18 @@ export function execute(
   let pc = 0;
   let steps = 0;
   while (pc < code.length) {
-    if (steps++ >= stepLimit) return "unresolved";
+    if (steps++ >= stepLimit) {
+      // 回しきれなかったループは、区間の抽象解釈で「正常に抜けない」ことを示せないか試す。
+      // それまでの繰り返しで抜けなかったことは実際に確かめてあるので、最後に外側の WHILE に来た時点から調べればよい。
+      const head = [...recent].reverse().find((sn) => sn.pc === 0);
+      if (head === undefined) return "unresolved";
+      return provesNoExit(code, head.stack, head.inPos >= input.length) ? "noexit" : "unresolved";
+    }
     const ins = code[pc]!;
     if (ins.op === Op.WHILE) {
       const n = st.length;
-      if (n <= EXACT_MAX_DEPTH) {
+      // 周期の短い繰り返しは下の比較で見つかるので、長く回ったときだけ状態の表を作る（文字列にするのが重いため）
+      if (steps > 256 && n <= EXACT_MAX_DEPTH) {
         const key = `${pc}|${stateKey(s)}`;
         if (seen.has(key)) return "cycle";
         seen.add(key);
@@ -342,6 +357,11 @@ export function execute(
         const before = s.out.length;
         if (!applySimple(ins.op, ins.value, s, input)) return "error";
         if (s.out.length !== before && !target.startsWith(s.out)) return "pruned";
+        // 巨大な整数の計算で時間を使い切らないよう、値が大きくなりすぎたら回すのをやめる（抽象解釈に任せる）
+        if (ins.op === Op.MUL || ins.op === Op.ADD || ins.op === Op.SUB) {
+          const v = st[st.length - 1]!;
+          if (v > HUGE || v < -HUGE) steps = stepLimit;
+        }
         pc++;
       }
     }
@@ -369,11 +389,79 @@ export function bodiesOfLength(len: number, allowed: (op: OpCode) => boolean): s
   return result;
 }
 
+/**
+ * 状態 s から入る WHILE B END の本体 B を、長さ maxBody 以下で 1 つずつ作って cb に渡す。
+ *
+ * 本体は符号語を 1 つずつ足して作り、ブロックを開くまでの部分は 1 回目の繰り返しとして実際に実行する。
+ * 1 回目の繰り返しは本体の先頭から無条件に実行されるので、そこで実行時エラーになるか、出力が目標から
+ * 外れた接頭辞は、どう伸ばしても同じことになる。その接頭辞から先は作らない。
+ *
+ * 1 回目の繰り返しの終わりにスタックの先頭が 0 になる本体（1 回で抜けるループ）は渡さない。
+ * そのループは DROP B DROP と同じ状態に着き、長さも同じなので、直線の文の列として別に数えられる。
+ */
+function forEachLoopBody(
+  s: MachineState,
+  maxBody: number,
+  words: readonly { code: string; op: OpCode; value: bigint }[],
+  input: number[],
+  target: string,
+  cb: (body: string, hasOutput: boolean) => void,
+): void {
+  const first: MachineState = { stack: [...s.stack], out: s.out, inPos: s.inPos };
+  first.stack.pop(); // WHILE が条件を下ろす
+  const rec = (body: string, open: number, st: MachineState | null, hasOutput: boolean) => {
+    if (open === 0) {
+      if (st === null) cb(body, hasOutput);
+      else {
+        const top = st.stack[st.stack.length - 1];
+        // 先頭がない（WHILE がエラーになる）か 0（1 回で抜ける）なら渡さない
+        if (top !== undefined && top !== 0n) cb(body, hasOutput);
+      }
+    }
+    for (const w of words) {
+      if (body.length + w.code.length > maxBody) continue;
+      const out = hasOutput || w.op === Op.OUTNUM || w.op === Op.OUTCHR;
+      if (w.op === Op.IF || w.op === Op.WHILE) {
+        rec(body + w.code, open + 1, null, out);
+      } else if (w.op === Op.END) {
+        if (open > 0) rec(body + w.code, open - 1, null, out);
+      } else if (st === null) {
+        rec(body + w.code, open, null, out);
+      } else {
+        const next: MachineState = { stack: [...st.stack], out: st.out, inPos: st.inPos };
+        if (!applySimple(w.op, w.value, next, input)) continue;
+        if (next.out !== st.out && !target.startsWith(next.out)) continue;
+        rec(body + w.code, open, next, out);
+      }
+    }
+  };
+  rec("", 0, first, false);
+}
+
+/** Map は 2^24 個ほどしか入らないので、いくつかに分けて持つ。 */
+class ShardedMap<V> {
+  private readonly shards: Map<string, V>[];
+  constructor(count = 64) {
+    this.shards = Array.from({ length: count }, () => new Map());
+  }
+  private shard(key: string): Map<string, V> {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 0x01000193);
+    return this.shards[(h >>> 0) % this.shards.length]!;
+  }
+  get(key: string): V | undefined {
+    return this.shard(key).get(key);
+  }
+  set(key: string, value: V): void {
+    this.shard(key).set(key, value);
+  }
+}
+
 export function search(options: SearchOptions): SearchResult {
   const t0 = Date.now();
   const { target, maxLength } = options;
   const input = Array.from(options.input ?? "", (c) => c.codePointAt(0)!);
-  const loopStepLimit = options.loopStepLimit ?? 100_000;
+  const loopStepLimit = options.loopStepLimit ?? 20_000;
   const forbidden = new Set((options.forbid ?? []).map((m) => m.toUpperCase()));
   const allowed = (op: OpCode) =>
     !(options.noInput && (op === Op.INNUM || op === Op.INCHR)) && !forbidden.has(OP_INFO[op]!.mnemonic);
@@ -381,15 +469,53 @@ export function search(options: SearchOptions): SearchResult {
     (o) => o.op !== Op.PUSH && o.op !== Op.IF && o.op !== Op.WHILE && o.op !== Op.END && allowed(o.op),
   );
 
-  const nodes = new Map<string, Node>();
+  const nodes = new ShardedMap<Node>();
   const buckets: string[][] = Array.from({ length: maxLength + 1 }, () => []);
-  const loops: Record<LoopOutcome, number> = { exit: 0, error: 0, pruned: 0, cycle: 0, translated: 0, unresolved: 0 };
+  const loops: Record<LoopOutcome, number> = { exit: 0, error: 0, pruned: 0, cycle: 0, translated: 0, noexit: 0, unresolved: 0 };
   const unresolved: Array<Unresolved & { cost: number }> = [];
   let loopsSkipped = 0;
 
   const isGoal = (s: MachineState) => s.out === target;
-  /** 状態 s から目標に届くのに最低限要る文字数。 */
-  const lowerBound = (s: MachineState) => (isGoal(s) ? 0 : OUTPUT_COST);
+
+  /**
+   * 残りの文字列 rest を出力するのに要る出力命令の数の最小値。
+   * 1 回の OUTCHR は 1 文字を、1 回の OUTNUM は整数の十進表記（"0" か、先頭が 0 でない数字列。負なら "-" 付き）を出す。
+   */
+  const printsMemo = new Map<string, number>();
+  const minPrints = (rest: string): number => {
+    if (rest === "") return 0;
+    let m = printsMemo.get(rest);
+    if (m !== undefined) return m;
+    const chars = Array.from(rest);
+    m = 1 + minPrints(chars.slice(1).join("")); // OUTCHR で 1 文字
+    for (let k = 1; k <= rest.length; k++) {
+      if (/^(0|-?[1-9][0-9]*)$/.test(rest.slice(0, k))) m = Math.min(m, 1 + minPrints(rest.slice(k)));
+    }
+    printsMemo.set(rest, m);
+    return m;
+  };
+
+  /**
+   * 状態 s から目標に届くのに最低限要る文字数（A* の下限。これを足して上限を超える状態は捨ててよい）。
+   *   - 出力命令は 1 回 3 文字で、少なくとも minPrints(残り) 回要る
+   *   - 次の出力命令は、その時点のスタックの先頭を出す。いまの先頭を出しても目標に合わないなら、
+   *     出力の前に少なくとも 1 つ命令（2 文字以上）が要る
+   */
+  const lowerBound = (s: MachineState): number => {
+    const rest = target.slice(s.out.length);
+    if (rest === "") return 0;
+    let best = 2 + OUTPUT_COST * minPrints(rest);
+    const top = s.stack[s.stack.length - 1];
+    if (top !== undefined) {
+      const text = top.toString();
+      if (rest.startsWith(text)) best = Math.min(best, OUTPUT_COST * (1 + minPrints(rest.slice(text.length))));
+      if (top >= 0n && top <= 0x10ffffn && !(top >= 0xd800n && top <= 0xdfffn)) {
+        const ch = String.fromCodePoint(Number(top));
+        if (rest.startsWith(ch)) best = Math.min(best, OUTPUT_COST * (1 + minPrints(rest.slice(ch.length))));
+      }
+    }
+    return best;
+  };
 
   const start: MachineState = { stack: [], out: "", inPos: 0 };
   const startKey = stateKey(start);
@@ -413,18 +539,19 @@ export function search(options: SearchOptions): SearchResult {
     }
   }
 
-  // ループの本体は長さごとに一度だけ列挙しておく。
-  const bodyCache = new Map<number, Array<{ body: string; code: Compiled[]; hasOutput: boolean }>>();
-  const bodies = (len: number) => {
-    let list = bodyCache.get(len);
-    if (list === undefined) {
-      list = bodiesOfLength(len, allowed).map((body) => {
-        const code = compile(WHILE_CODE + body + END_CODE);
-        return { body, code, hasOutput: code.some((i) => i.op === Op.OUTNUM || i.op === Op.OUTCHR) };
-      });
-      bodyCache.set(len, list);
+  // ループの本体に使う符号語（PUSH n は本体の長さに収まるものだけ）。
+  const bodyWords = (room: number) => {
+    const words: { code: string; op: OpCode; value: bigint }[] = [];
+    for (const o of OPS) {
+      if (!allowed(o.op) || o.op === Op.PUSH) continue;
+      words.push({ code: o.code, op: o.op, value: 0n });
     }
-    return list;
+    if (allowed(Op.PUSH)) {
+      for (let n = 0n; C(Op.PUSH).length + literalLength(n) <= room; n++) {
+        words.push({ code: C(Op.PUSH) + encodeLiteral(n), op: Op.PUSH, value: n });
+      }
+    }
+    return words;
   };
 
   function anyPrefix(key: string): string {
@@ -469,25 +596,26 @@ export function search(options: SearchOptions): SearchResult {
       }
       // WHILE B END（条件が 0 でないときだけ。0 なら DROP に負ける）
       const top = s.stack[s.stack.length - 1];
-      if (top !== undefined && top !== 0n) {
+      if (!options.noLoops && top !== undefined && top !== 0n) {
         const frame = WHILE_CODE.length + END_CODE.length;
-        for (let len = 0; frame + len <= room; len++) {
-          for (const { body, code, hasOutput } of bodies(len)) {
+        const maxBody = Math.min(room - frame, options.maxLoopBody ?? Number.POSITIVE_INFINITY);
+        if (maxBody >= 0) {
+          forEachLoopBody(s, maxBody, bodyWords(maxBody), input, target, (body, hasOutput) => {
             // 本体に出力命令がなければ、ループの後に出力命令が少なくとも 1 つ要る。
-            if (!hasOutput && cost + frame + len + OUTPUT_COST > maxLength) {
+            if (!hasOutput && cost + frame + body.length + OUTPUT_COST > maxLength) {
               loopsSkipped++;
-              continue;
+              return;
             }
-            const next: MachineState = { stack: [...s.stack], out: s.out, inPos: s.inPos };
-            const outcome = execute(code, next, input, target, loopStepLimit);
-            loops[outcome]++;
             const stmt = WHILE_CODE + body + END_CODE;
+            const next: MachineState = { stack: [...s.stack], out: s.out, inPos: s.inPos };
+            const outcome = execute(compile(stmt), next, input, target, loopStepLimit);
+            loops[outcome]++;
             if (outcome === "exit") relax(key, next, cost + stmt.length, stmt);
             else if (outcome === "unresolved") {
               const lowerBound = cost + stmt.length + (hasOutput ? 0 : OUTPUT_COST);
               unresolved.push({ cost, lowerBound, prefix: anyPrefix(key), loop: stmt, stack: s.stack.join(" "), out: s.out });
             }
-          }
+          });
         }
       }
     }
