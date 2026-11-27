@@ -150,15 +150,16 @@ function modResult(b: Iv, a: Iv = TOP): Iv {
 }
 
 /**
- * 抽象的な値。区間 iv と、分かっていれば関係 off を持つ。
- * off は「この値は、自分が置かれているスタックの添字（いちばん下を 0 とする）に off を足したもの」を表す。
- * DEPTH が積む値は、積まれた位置の添字に等しい（off = 0）。この関係は値を動かしても、
- * 動かした距離だけ off をずらせば保てる。PICK の深さが関係を持てば、取り出す位置の添字が定数に決まる。
+ * 抽象的な値。値の区間 iv と、関係の区間 off を持つ。
+ * off は「（この値）−（自分が置かれているスタックの添字。いちばん下を 0 とする）」の区間を表す。分からなければ全体。
+ * DEPTH が積む値は、積まれた位置の添字に等しい（off = [0, 0]）。この関係は値を動かしても、
+ * 動かした距離だけ off をずらせば保てる。PICK の深さの off が 1 点なら、取り出す位置の添字が定数に決まる。
  * 値の区間は、iv と「添字の区間 + off」の共通部分になる。
  */
-type AVal = { iv: Iv; off: bigint | null };
+type AVal = { iv: Iv; off: Iv };
 
-const ivVal = (iv: Iv): AVal => ({ iv, off: null });
+const ivVal = (iv: Iv): AVal => ({ iv, off: TOP });
+const isPoint = (v: Iv): v is Iv & { lo: bigint; hi: bigint } => v.lo !== null && v.lo === v.hi;
 
 /** 2 つの区間の共通部分。空なら a を返す（空になるのは到達しない場合だけなので、それで健全）。 */
 function meetIv(a: Iv, b: Iv): Iv {
@@ -200,7 +201,7 @@ function slotIndex(s: AStack, j: number): Iv {
 
 /** 添字 index にある値 v の区間。 */
 function valueAt(v: AVal, index: Iv): Iv {
-  return v.off === null ? v.iv : meetIv(v.iv, addIv(index, exact(v.off)));
+  return meetIv(v.iv, addIv(index, v.off));
 }
 
 /** middle の値の添字の範囲。 */
@@ -211,11 +212,11 @@ function midIndex(s: AStack): Iv {
 
 /** 添字 from にあった値を添字 to へ動かしたもの（from − to は定数）。 */
 function moved(v: AVal, delta: bigint): AVal {
-  return { iv: v.iv, off: v.off === null ? null : v.off + delta };
+  return { iv: v.iv, off: add(v.off, delta) };
 }
 
 function joinVal(a: AVal, ia: Iv, b: AVal, ib: Iv): AVal {
-  return { iv: joinIv(valueAt(a, ia), valueAt(b, ib)), off: a.off !== null && a.off === b.off ? a.off : null };
+  return { iv: joinIv(valueAt(a, ia), valueAt(b, ib)), off: joinIv(a.off, b.off) };
 }
 
 function cloneStack(s: AStack): AStack {
@@ -224,9 +225,9 @@ function cloneStack(s: AStack): AStack {
 
 function push(s: AStack, v: AVal): void {
   // 位置が決まっている所に定数を積むときは、関係の形で持つ（精度は落ちず、値を動かしても関係が保てる）
-  if (v.off === null && v.iv.lo !== null && v.iv.lo === v.iv.hi) {
+  if (isPoint(v.iv)) {
     const index = slotIndex(s, s.window.length);
-    if (index.lo !== null && index.lo === index.hi) v = { iv: v.iv, off: v.iv.lo - index.lo };
+    if (isPoint(index)) v = { iv: v.iv, off: meetIv(v.off, exact(v.iv.lo - index.lo)) };
   }
   s.window.push(v);
   if (s.window.length > W) {
@@ -330,24 +331,24 @@ function shrinkBase(s: AStack, n: number): AStack {
   let lo: bigint | null = null;
   let hi: bigint | null = null;
   let nz = true;
-  let off: bigint | null | undefined;
+  let off: Iv | undefined;
   movedVals.forEach((v, i) => {
     lo = lo === null || v < lo ? v : lo;
     hi = hi === null || v > hi ? v : hi;
     if (v === 0n) nz = false;
     const o = v - BigInt(n + i);
-    off = off === undefined ? o : off === o ? off : null;
+    off = off === undefined ? exact(o) : joinIv(off, exact(o));
   });
   let iv = mk(lo, hi, nz);
   const hadMid = s.mid !== null && !(s.midCount.lo === 0n && s.midCount.hi === 0n);
   if (hadMid) {
     iv = joinIv(iv, valueAt(s.mid!, midIndex(s)));
-    off = s.mid!.off !== null && s.mid!.off === off ? off : null;
+    off = off === undefined ? s.mid!.off : joinIv(off, s.mid!.off);
   }
   return {
     base: s.base.slice(0, n),
     midCount: add(s.midCount, movedVals.length),
-    mid: { iv, off: off ?? null },
+    mid: { iv, off: off ?? TOP },
     window: [...s.window],
   };
 }
@@ -413,7 +414,7 @@ function joinStack(a: AStack | null, b: AStack | null): AStack | null {
 }
 
 function widenVal(old: AVal, next: AVal): AVal {
-  return { iv: widenIv(old.iv, next.iv), off: old.off !== null && old.off === next.off ? next.off : null };
+  return { iv: widenIv(old.iv, next.iv), off: widenIv(old.off, next.off) };
 }
 
 function widenStack(old: AStack, next: AStack): AStack {
@@ -428,7 +429,7 @@ function widenStack(old: AStack, next: AStack): AStack {
   };
 }
 
-const sameVal = (a: AVal, b: AVal) => eqIv(a.iv, b.iv) && a.off === b.off;
+const sameVal = (a: AVal, b: AVal) => eqIv(a.iv, b.iv) && eqIv(a.off, b.off);
 
 function sameStack(a: AStack, b: AStack): boolean {
   if (a.base.length !== b.base.length) return false;
@@ -469,7 +470,7 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
         break;
       case Op.DEPTH:
         // 積まれる値は積む前の高さで、それは積まれる位置の添字に等しい
-        push(st, { iv: slotIndex(st, st.window.length), off: 0n });
+        push(st, { iv: slotIndex(st, st.window.length), off: exact(0n) });
         break;
       case Op.INCHR:
         push(st, ivVal(inputEmpty ? exact(-1n) : mk(-1n, 0x10ffffn)));
@@ -528,10 +529,10 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
       case Op.PICK:
       case Op.ROLL: {
         const top = w[w.length - 1];
-        if (top !== undefined && top.off !== null) {
+        if (top !== undefined && isPoint(top.off)) {
           // 深さの値は（下ろした後の高さ h）+ off なので、取り出す位置の添字は h − 1 − (h + off) = −1 − off
           w.pop();
-          const t = -1n - top.off;
+          const t = -1n - top.off.lo;
           if (t < 0n) {
             dead = true;
             break;
@@ -647,10 +648,9 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
         // a と b がどちらも window にあって関係を持てば、a − b は定数に決まる（b は a のすぐ上にある）
         const bRel = w.length >= 2 ? w[w.length - 1]! : undefined;
         const aRel = w.length >= 2 ? w[w.length - 2]! : undefined;
-        const diff =
-          aRel !== undefined && bRel !== undefined && aRel.off !== null && bRel.off !== null
-            ? aRel.off - bRel.off - 1n
-            : undefined;
+        // a − b の区間（a は添字 i、b は添字 i + 1 にある）
+        const diffIv = aRel !== undefined && bRel !== undefined ? add(addIv(aRel.off, negIv(bRel.off)), -1) : TOP;
+        const diff = isPoint(diffIv) ? diffIv.lo : undefined;
         const bIv = popIv(st);
         const aVal = w[w.length - 1];
         const aIndex = aVal === undefined ? undefined : slotIndex(st, w.length - 1);
@@ -670,20 +670,18 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
                 : ins.op === Op.MUL
                   ? meetIv(mulIv(aIv, aIv), mk(0n, null, aIv.nz))
                   : undefined
-            : diff !== undefined && diff < 0n && aIv.lo !== null && aIv.lo >= 0n
+            : diffIv.hi !== null && diffIv.hi < 0n && aIv.lo !== null && aIv.lo >= 0n
               ? ins.op === Op.DIV
                 ? exact(0n)
                 : ins.op === Op.MOD
                   ? aIv
                   : undefined
-              : diff !== undefined && diff > 0n && bIv.lo !== null && bIv.lo >= 1n
-                ? // a = b + diff、b ≥ 1 なら ⌊a/b⌋ = 1 + ⌊diff/b⌋、a mod b = diff mod b
+              : diffIv.lo !== null && diffIv.lo > 0n && bIv.lo !== null && bIv.lo >= 1n
+                ? // a = b + d（d > 0）、b ≥ 1 なら ⌊a/b⌋ = 1 + ⌊d/b⌋ ≥ 1、a mod b = d mod b
                   ins.op === Op.DIV
-                  ? mk(1n, 1n + diff / bIv.lo)
+                  ? mk(1n, diffIv.hi === null ? null : 1n + diffIv.hi / bIv.lo)
                   : ins.op === Op.MOD
-                    ? bIv.lo > diff
-                      ? exact(diff)
-                      : modResult(bIv, exact(diff))
+                    ? modResult(bIv, diffIv)
                     : undefined
                 : undefined;
         if (special !== undefined) {
@@ -695,16 +693,21 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
             r = addIv(aIv, bIv);
             break;
           case Op.SUB:
-            r = diff !== undefined ? exact(diff) : addIv(aIv, negIv(bIv));
+            r = meetIv(addIv(aIv, negIv(bIv)), diffIv);
             break;
           case Op.MUL:
             r = mulIv(aIv, bIv);
             break;
           case Op.EQ:
-            r = diff !== undefined ? exact(diff === 0n ? 1n : 0n) : eqResult(aIv, bIv);
+            r = diff === 0n ? exact(1n) : !contains0(diffIv) ? exact(0n) : eqResult(aIv, bIv);
             break;
           case Op.LT:
-            r = diff !== undefined ? exact(diff < 0n ? 1n : 0n) : ltResult(aIv, bIv);
+            r =
+              diffIv.hi !== null && diffIv.hi < 0n
+                ? exact(1n)
+                : diffIv.lo !== null && diffIv.lo >= 0n
+                  ? exact(0n)
+                  : ltResult(aIv, bIv);
             break;
           case Op.MOD:
             r = modResult(bIv, aIv);
@@ -713,8 +716,9 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
             r = divResult(aIv, bIv); // DIV
         }
         // 関係を持つ値 ± 定数は、関係も保ったまま積める（結果は a のあった位置に置かれる）
-        if (aVal !== undefined && aVal.off !== null && aIndex !== undefined && bIv.lo !== null && bIv.lo === bIv.hi && (ins.op === Op.ADD || ins.op === Op.SUB)) {
-          push(st, { iv: r, off: aVal.off + (ins.op === Op.ADD ? bIv.lo : -bIv.lo) });
+        if (aVal !== undefined && aIndex !== undefined && (ins.op === Op.ADD || ins.op === Op.SUB)) {
+          // 結果は a のあった位置に置かれるので、関係は a の関係 ± b の区間になる
+          push(st, { iv: r, off: addIv(aVal.off, ins.op === Op.ADD ? bIv : negIv(bIv)) });
         } else {
           push(st, ivVal(r));
         }

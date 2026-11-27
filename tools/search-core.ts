@@ -301,6 +301,7 @@ export function execute(
 ): LoopOutcome {
   const seen = new Set<string>();
   const recent: Snapshot[] = [];
+  let outerHead: Snapshot | undefined;
   const st = s.stack;
   let pc = 0;
   let steps = 0;
@@ -308,9 +309,8 @@ export function execute(
     if (steps++ >= stepLimit) {
       // 回しきれなかったループは、区間の抽象解釈で「正常に抜けない」ことを示せないか試す。
       // それまでの繰り返しで抜けなかったことは実際に確かめてあるので、最後に外側の WHILE に来た時点から調べればよい。
-      const head = [...recent].reverse().find((sn) => sn.pc === 0);
-      if (head === undefined) return "unresolved";
-      return provesNoExit(code, head.stack, head.inPos >= input.length) ? "noexit" : "unresolved";
+      if (outerHead === undefined) return "unresolved";
+      return provesNoExit(code, outerHead.stack, outerHead.inPos >= input.length) ? "noexit" : "unresolved";
     }
     const ins = code[pc]!;
     if (ins.op === Op.WHILE) {
@@ -335,7 +335,10 @@ export function execute(
         }
         if (same) return delta === 0 ? "cycle" : "translated";
       }
-      recent.push({ pc, stack: [...st], out: s.out, inPos: s.inPos, low: n, sawDepth: false });
+      const snapshot = { pc, stack: [...st], out: s.out, inPos: s.inPos, low: n, sawDepth: false };
+      recent.push(snapshot);
+      // 外側の WHILE の時点は、内側のループの時点に押し出されないよう別に覚えておく
+      if (pc === 0) outerHead = snapshot;
       if (recent.length > RECENT) recent.shift();
     }
     const depth = accessDepth(ins.op, st);
