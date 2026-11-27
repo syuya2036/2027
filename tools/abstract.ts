@@ -444,6 +444,12 @@ interface Code {
   target: number;
 }
 
+/** 先頭の値の区間。スタックが空なら undefined。 */
+function topValue(s: AStack): Iv | undefined {
+  const j = s.window.length - 1;
+  return j >= 0 ? valueAt(s.window[j]!, slotIndex(s, j)) : peekIv(s, 0);
+}
+
 function topSlots(s: AStack, k: number): boolean {
   return s.window.length >= k;
 }
@@ -596,8 +602,44 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
         pc = end + 1;
         continue;
       }
-      case Op.WHILE:
-        throw new GiveUp();
+      case Op.WHILE: {
+        // 入れ子のループも、その先頭の状態の不動点を求めて扱う。抜けるのは条件が 0 でありうるときだけ
+        const end = ins.target - 1; // 対応する END の位置
+        let h: AStack = st;
+        let converged = false;
+        for (let iter = 0; iter < 100; iter++) {
+          const c = topValue(h);
+          if (c === undefined) break; // WHILE が必ずエラーになる
+          if (c.lo === 0n && c.hi === 0n) {
+            converged = true; // 本体には入らない
+            break;
+          }
+          const inside = cloneStack(h);
+          popIv(inside);
+          const after = run(code, pc + 1, end, inside, inputEmpty);
+          let joined = after === null ? h : joinStack(h, after)!;
+          if (iter >= 3) joined = widenStack(h, joined);
+          if (sameStack(joined, h)) {
+            converged = true;
+            break;
+          }
+          h = joined;
+        }
+        if (!converged) {
+          const c = topValue(h);
+          if (c !== undefined) throw new GiveUp();
+        }
+        const c = topValue(h);
+        if (c === undefined || !mayBeZero(c)) {
+          s = null; // 内側のループは正常に抜けない
+        } else {
+          const out = cloneStack(h);
+          popIv(out);
+          s = out;
+        }
+        pc = end + 1;
+        continue;
+      }
       case Op.END:
         break;
       default: {
@@ -634,7 +676,16 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
                 : ins.op === Op.MOD
                   ? aIv
                   : undefined
-              : undefined;
+              : diff !== undefined && diff > 0n && bIv.lo !== null && bIv.lo >= 1n
+                ? // a = b + diff、b ≥ 1 なら ⌊a/b⌋ = 1 + ⌊diff/b⌋、a mod b = diff mod b
+                  ins.op === Op.DIV
+                  ? mk(1n, 1n + diff / bIv.lo)
+                  : ins.op === Op.MOD
+                    ? bIv.lo > diff
+                      ? exact(diff)
+                      : modResult(bIv, exact(diff))
+                    : undefined
+                : undefined;
         if (special !== undefined) {
           push(st, ivVal(special));
           break;
