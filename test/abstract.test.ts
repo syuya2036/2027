@@ -66,7 +66,7 @@ test("区間の演算は具体的な値の結果を含む", async () => {
       ["add", (x, y) => x + y],
     ];
     for (const [name, f] of ops) {
-      const r = name === "div" ? o.divResult(a, b) : name === "mod" ? o.modResult(b) : name === "mul" ? o.mulIv(a, b) : o.addIv(a, b);
+      const r = name === "div" ? o.divResult(a, b) : name === "mod" ? o.modResult(b, a) : name === "mul" ? o.mulIv(a, b) : o.addIv(a, b);
       for (const x of sample(ra)) for (const y of sample(rb)) {
         const v = f(x, y);
         if (v !== undefined) assert.ok(has(r, v), `${name} ${ra} ${rb}: ${x},${y} -> ${v} not in ${r.lo}..${r.hi}`);

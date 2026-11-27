@@ -137,7 +137,12 @@ function ltResult(a: Iv, b: Iv): Iv {
   return BOOL;
 }
 
-function modResult(b: Iv): Iv {
+function modResult(b: Iv, a: Iv = TOP): Iv {
+  if (b.lo !== null && b.lo > 0n) {
+    // 0 ≤ a < b なら a のまま。−b ≤ a < 0 なら a + b
+    if (a.lo !== null && a.lo >= 0n && a.hi !== null && a.hi < b.lo) return a;
+    if (a.lo !== null && a.lo >= -b.lo && a.hi !== null && a.hi < 0n) return addIv(a, b);
+  }
   // 床除算の剰余は除数と同じ符号で、絶対値は除数より小さい
   if (b.lo !== null && b.lo > 0n) return mk(0n, b.hi === null ? null : b.hi - 1n);
   if (b.hi !== null && b.hi < 0n) return mk(b.lo === null ? null : b.lo + 1n, 0n);
@@ -521,6 +526,13 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
         break;
       default: {
         // 二項演算。結果は a のあった位置に置かれる
+        // a と b がどちらも window にあって関係を持てば、a − b は定数に決まる（b は a のすぐ上にある）
+        const bRel = w.length >= 2 ? w[w.length - 1]! : undefined;
+        const aRel = w.length >= 2 ? w[w.length - 2]! : undefined;
+        const diff =
+          aRel !== undefined && bRel !== undefined && aRel.off !== null && bRel.off !== null
+            ? aRel.off - bRel.off - 1n
+            : undefined;
         const bIv = popIv(st);
         const aVal = w[w.length - 1];
         const aIndex = aVal === undefined ? undefined : slotIndex(st, w.length - 1);
@@ -535,19 +547,19 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
             r = addIv(aIv, bIv);
             break;
           case Op.SUB:
-            r = addIv(aIv, negIv(bIv));
+            r = diff !== undefined ? exact(diff) : addIv(aIv, negIv(bIv));
             break;
           case Op.MUL:
             r = mulIv(aIv, bIv);
             break;
           case Op.EQ:
-            r = eqResult(aIv, bIv);
+            r = diff !== undefined ? exact(diff === 0n ? 1n : 0n) : eqResult(aIv, bIv);
             break;
           case Op.LT:
-            r = ltResult(aIv, bIv);
+            r = diff !== undefined ? exact(diff < 0n ? 1n : 0n) : ltResult(aIv, bIv);
             break;
           case Op.MOD:
-            r = modResult(bIv);
+            r = modResult(bIv, aIv);
             break;
           default:
             r = divResult(aIv, bIv); // DIV
