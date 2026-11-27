@@ -320,9 +320,71 @@ function peekRange(s: AStack, k: Iv): Iv | undefined {
   return r ?? undefined;
 }
 
+/**
+ * base を下から n 個だけ残し、それより上の base の値を middle の下の端に移す。
+ * base はどれも同じ具体的なスタックの下の部分なので、短いほうは長いほうの接頭辞になっている。
+ */
+function shrinkBase(s: AStack, n: number): AStack {
+  if (s.base.length <= n) return s;
+  const movedVals = s.base.slice(n);
+  let lo: bigint | null = null;
+  let hi: bigint | null = null;
+  let nz = true;
+  let off: bigint | null | undefined;
+  movedVals.forEach((v, i) => {
+    lo = lo === null || v < lo ? v : lo;
+    hi = hi === null || v > hi ? v : hi;
+    if (v === 0n) nz = false;
+    const o = v - BigInt(n + i);
+    off = off === undefined ? o : off === o ? off : null;
+  });
+  let iv = mk(lo, hi, nz);
+  const hadMid = s.mid !== null && !(s.midCount.lo === 0n && s.midCount.hi === 0n);
+  if (hadMid) {
+    iv = joinIv(iv, valueAt(s.mid!, midIndex(s)));
+    off = s.mid!.off !== null && s.mid!.off === off ? off : null;
+  }
+  return {
+    base: s.base.slice(0, n),
+    midCount: add(s.midCount, movedVals.length),
+    mid: { iv, off: off ?? null },
+    window: [...s.window],
+  };
+}
+
+/** スタック全体を 1 つの middle にまとめる（どこの値が抜かれるか分からない ROLL のため）。 */
+function collapse(s: AStack): AStack {
+  const t = shrinkBase(s, 0);
+  while (t.window.length > 0) {
+    const index = slotIndex(t, 0);
+    const v0 = t.window.shift()!;
+    const hadMid = t.mid !== null && !(t.midCount.lo === 0n && t.midCount.hi === 0n);
+    t.mid = hadMid ? joinVal(t.mid!, midIndex(t), v0, index) : v0;
+    t.midCount = add(t.midCount, 1);
+  }
+  return t;
+}
+
+/** どこかの値を 1 つ抜いて先頭に積む（ROLL の深さが分からないとき）。必ずエラーなら null。 */
+function rollSomewhere(s: AStack): AStack | null {
+  const t = collapse(s);
+  if (t.mid === null || (t.midCount.hi !== null && t.midCount.hi < 1n)) return null;
+  const v = valueAt(t.mid, midIndex(t));
+  const lo = t.midCount.lo === null || t.midCount.lo <= 1n ? 0n : t.midCount.lo - 1n;
+  t.midCount = mk(lo, t.midCount.hi === null ? null : t.midCount.hi - 1n);
+  if (t.midCount.hi === 0n) t.mid = null;
+  push(t, ivVal(v));
+  return t;
+}
+
 function joinStack(a: AStack | null, b: AStack | null): AStack | null {
   if (a === null) return b;
   if (b === null) return a;
+  if (a.base.length !== b.base.length) {
+    const nb = Math.min(a.base.length, b.base.length);
+    a = shrinkBase(a, nb);
+    b = shrinkBase(b, nb);
+  }
   const n = Math.min(a.window.length, b.window.length);
   // 長いほうの window の下の部分を middle に移す
   const fold = (s: AStack) => {
@@ -355,6 +417,7 @@ function widenVal(old: AVal, next: AVal): AVal {
 }
 
 function widenStack(old: AStack, next: AStack): AStack {
+  if (old.base.length > next.base.length) old = shrinkBase(old, next.base.length);
   const n = next.window.length;
   const top = old.window.slice(old.window.length - n);
   return {
@@ -368,6 +431,7 @@ function widenStack(old: AStack, next: AStack): AStack {
 const sameVal = (a: AVal, b: AVal) => eqIv(a.iv, b.iv) && a.off === b.off;
 
 function sameStack(a: AStack, b: AStack): boolean {
+  if (a.base.length !== b.base.length) return false;
   if (a.window.length !== b.window.length || !eqIv(a.midCount, b.midCount)) return false;
   if ((a.mid === null) !== (b.mid === null)) return false;
   if (a.mid !== null && !sameVal(a.mid, b.mid!)) return false;
@@ -466,7 +530,11 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
             dead = true;
             break;
           }
-          if (ins.op === Op.ROLL) throw new GiveUp();
+          if (ins.op === Op.ROLL) {
+            s = rollSomewhere(st);
+            pc++;
+            continue;
+          }
           const v = valueAtIndex(st, t);
           if (v === undefined) throw new GiveUp();
           push(st, ivVal(v));
@@ -483,7 +551,12 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
           else push(st, ivVal(v));
           break;
         }
-        if (k.lo === null || k.lo !== k.hi || k.lo < 0n) throw new GiveUp();
+        if (k.lo === null || k.lo !== k.hi || k.lo < 0n) {
+          if (ins.op === Op.PICK) throw new GiveUp();
+          s = rollSomewhere(st);
+          pc++;
+          continue;
+        }
         if (k.lo >= BigInt(Number.MAX_SAFE_INTEGER)) {
           dead = true;
           break;
@@ -503,7 +576,10 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
           if (v === undefined) dead = true;
           else push(st, v);
         } else {
-          throw new GiveUp(); // window より下の値を抜くと middle と base の並びが崩れる
+          // window より下の値を抜くと middle と base の並びが崩れるので、全体を 1 つにまとめてから扱う
+          s = rollSomewhere(st);
+          pc++;
+          continue;
         }
         break;
       }
@@ -542,6 +618,27 @@ function run(code: Code[], from: number, to: number, start: AStack | null, input
           break;
         }
         let r: Iv;
+        // a = b のとき（差が 0）、a < b で a ≥ 0 のとき（差が負）は、DIV、MOD、MUL の結果が決まる
+        const special =
+          diff === 0n
+            ? ins.op === Op.DIV
+              ? exact(1n)
+              : ins.op === Op.MOD
+                ? exact(0n)
+                : ins.op === Op.MUL
+                  ? meetIv(mulIv(aIv, aIv), mk(0n, null, aIv.nz))
+                  : undefined
+            : diff !== undefined && diff < 0n && aIv.lo !== null && aIv.lo >= 0n
+              ? ins.op === Op.DIV
+                ? exact(0n)
+                : ins.op === Op.MOD
+                  ? aIv
+                  : undefined
+              : undefined;
+        if (special !== undefined) {
+          push(st, ivVal(special));
+          break;
+        }
         switch (ins.op) {
           case Op.ADD:
             r = addIv(aIv, bIv);
