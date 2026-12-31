@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>2027 browser test</title>
+<script type="module">
+  import { run, runAsync, createWorkerRunner, assemble, RunCancelledError } from "/dist/index.js";
+
+  async function main() {
+    const results = {};
+    // 1. 同期実行
+    results.sync = run("0022222022007770").output;
+
+    // 2. メインスレッドで無限ループを動かしても、タイマーとアニメーションのフレームが進む
+    const forever = assemble("1 WHILE 1 END");
+    let frames = 0;
+    let ticks = 0;
+    const raf = () => {
+      frames++;
+      handle = requestAnimationFrame(raf);
+    };
+    let handle = requestAnimationFrame(raf);
+    const timer = setInterval(() => ticks++, 10);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("stopped")), 500);
+    try {
+      await runAsync(forever, { signal: controller.signal, limits: { maxSteps: Infinity } });
+      results.async = "not aborted";
+    } catch (e) {
+      results.async = e.message;
+    }
+    cancelAnimationFrame(handle);
+    clearInterval(timer);
+    results.frames = frames;
+    results.ticks = ticks;
+
+    // 3. Worker で実行。無限ループは時間切れで止め、次の実行は新しい Worker で行う
+    const runner = createWorkerRunner(() => new Worker("/dist/worker.js", { type: "module" }));
+    const chunks = [];
+    const hello = await runner.run(assemble('"Hello from a worker"'), { onOutput: (s) => chunks.push(s) });
+    results.worker = hello.output;
+    results.workerChunks = chunks.join("");
+    try {
+      await runner.run(forever, { timeoutMs: 300, limits: { maxSteps: Infinity } });
+      results.workerTimeout = "not cancelled";
+    } catch (e) {
+      results.workerTimeout = e instanceof RunCancelledError ? "cancelled" : String(e);
+    }
+    const after = await runner.run("0022222022007770");
+    results.workerAfter = after.output;
+    const err = await runner.run("0021");
+    results.workerError = err.error.kind;
+    runner.dispose();
+    return results;
+  }
+  window.__results = main().catch((e) => ({ error: String(e && e.stack || e) }));
+</script>

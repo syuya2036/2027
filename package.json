@@ -1,0 +1,42 @@
+{
+  "name": "lang-2027",
+  "version": "1.0.0",
+  "description": "0, 2, 7 の 3 文字だけで書く難解プログラミング言語 2027 の処理系",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./src/*": "./src/*"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "bin": {
+    "lang2027": "./bin/2027.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:browser": "node test/browser/run.ts",
+    "search": "node tools/search.ts",
+    "bruteforce": "node tools/bruteforce.ts",
+    "analyze": "node tools/analyze.ts",
+    "examples": "node tools/build-examples.ts",
+    "prepare": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^6.0.2"
+  }
+}
